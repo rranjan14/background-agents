@@ -44,6 +44,13 @@ export interface EnvConfig {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_APP_INSTALLATION_ID?: string;
 
+  // Optional second GitHub App whose installation token submits code reviews,
+  // brokered to review sandboxes by GET /sessions/:id/review-token. All three
+  // unset means the deployment runs no reviewer App.
+  GITHUB_REVIEWER_APP_ID?: string;
+  GITHUB_REVIEWER_APP_PRIVATE_KEY?: string;
+  GITHUB_REVIEWER_APP_INSTALLATION_ID?: string;
+
   // GitLab secrets (for git operations and API access when SCM_PROVIDER=gitlab)
   GITLAB_ACCESS_TOKEN?: string;
   GITLAB_NAMESPACE?: string; // Group namespace to scope repository listing
@@ -52,6 +59,7 @@ export interface EnvConfig {
   DEPLOYMENT_NAME: string;
   APP_NAME?: string; // Display name for user-visible UI, PR footers, and HTTP User-Agent headers
   GITHUB_BOT_USERNAME: string; // GitHub App bot login used for self-origin checks
+  ENABLE_NOOP_PROVIDER?: string; // "true" exposes the noop test model provider
   SCM_PROVIDER?: string; // Source control provider for this deployment (default: github)
   WORKER_URL?: string; // Base URL for the worker (for callbacks)
   WEB_APP_URL?: string; // Base URL for the web app (for PR links)

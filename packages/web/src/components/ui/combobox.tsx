@@ -60,7 +60,10 @@ interface ComboboxProps<T = string> {
   prependContent?: (helpers: { select: (value: T) => void }) => ReactNode;
   disabled?: boolean;
   triggerClassName?: string;
+  triggerAsCombobox?: boolean;
   maxDisplayed?: number;
+  describedBy?: string;
+  invalid?: boolean;
 }
 
 export function Combobox<T = string>({
@@ -78,7 +81,10 @@ export function Combobox<T = string>({
   prependContent,
   disabled = false,
   triggerClassName = "",
+  triggerAsCombobox = false,
   maxDisplayed,
+  describedBy,
+  invalid = false,
 }: ComboboxProps<T>) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -275,10 +281,15 @@ export function Combobox<T = string>({
         onClick={() => !disabled && setOpen(!open)}
         disabled={disabled}
         className={triggerClassName}
+        role={triggerAsCombobox ? "combobox" : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={listboxId}
+        aria-activedescendant={triggerAsCombobox && open ? activeOptionId : undefined}
+        aria-autocomplete={triggerAsCombobox ? "none" : undefined}
         aria-labelledby={labelId ? `${labelId} ${valueId}` : undefined}
+        aria-describedby={describedBy}
+        aria-invalid={invalid || undefined}
       >
         {/* `contents` keeps this wrapper out of the trigger's layout while giving the
             rendered value an id that aria-labelledby can point at. */}
@@ -299,7 +310,7 @@ export function Combobox<T = string>({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={searchPlaceholder}
-                className="w-full px-2 py-1.5 text-sm bg-input border border-border focus:outline-none focus:ring-2 focus:ring-ring focus:border-transparent placeholder:text-secondary-foreground text-foreground"
+                className="w-full px-2 py-1.5 text-sm bg-input border border-border focus:outline-hidden focus:ring-2 focus:ring-ring focus:border-transparent placeholder:text-secondary-foreground text-foreground"
                 role="combobox"
                 aria-expanded={open}
                 aria-controls={listboxId}
@@ -417,7 +428,7 @@ function OptionButton<T>({
           </span>
         )}
       </div>
-      {isSelected && <CheckIcon className="w-4 h-4 text-accent flex-shrink-0" />}
+      {isSelected && <CheckIcon className="w-4 h-4 text-accent shrink-0" />}
     </button>
   );
 }

@@ -1,15 +1,17 @@
 "use client";
 
+import Link from "next/link";
 import ReactMarkdown from "react-markdown";
 import { MarkdownPre, MermaidMarkdownContext } from "./mermaid-code-block";
 import rehypeHighlight from "rehype-highlight";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-import type { ComponentPropsWithoutRef } from "react";
+import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import type { Root, RootContent } from "mdast";
 import { isPathWithLineReference, isRepositoryFileHref } from "@/lib/diff-file-links";
 import { useSessionFileLinks } from "@/lib/session-file-links";
 import { getSafeExternalUrl } from "@/lib/urls";
+import { newSessionLinkHref } from "@/lib/new-session-link";
 import { remarkClosedFences } from "@/lib/remark-closed-fences";
 
 // Strict sanitization schema to prevent XSS
@@ -92,8 +94,9 @@ interface SafeMarkdownProps {
   /**
    * - `plain`: every sanitized link opens in a new tab.
    * - `repositoryFiles`: inside a session, links to changed repository files open in the
-   *   changes panel. Only agent-authored text opts in; other markdown (e.g. pull request
-   *   bodies) keeps plain links.
+   *   changes panel, and new-session links (such as onboarding starter tasks) open the
+   *   composer in the same tab. Only agent-authored text opts in; other markdown (e.g. pull
+   *   request bodies) keeps plain links.
    * - `externalOnly`: untrusted repository documents. Only safe external URLs open; relative
    *   and in-page links are inert so the document cannot navigate the session.
    */
@@ -149,6 +152,15 @@ function RepositoryFileMarkdownLink({ href, children, ...props }: ComponentProps
   );
 }
 
+/** Opens the new-session composer with the link's repository and prompt; nothing is sent. */
+function NewSessionMarkdownLink({ href, children }: { href: string; children?: ReactNode }) {
+  return (
+    <Link href={href} className="text-accent hover:underline" title="Open as a new session">
+      {children}
+    </Link>
+  );
+}
+
 function ExternalOnlyMarkdownLink({ href, children, ...props }: ComponentPropsWithoutRef<"a">) {
   const externalHref = getSafeExternalUrl(href);
   if (!externalHref) {
@@ -199,7 +211,7 @@ export function SafeMarkdown({
 }: SafeMarkdownProps) {
   return (
     <div
-      className={`prose prose-sm dark:prose-invert min-w-0 max-w-none break-words [overflow-wrap:anywhere] ${className}`}
+      className={`prose prose-sm dark:prose-invert min-w-0 max-w-none wrap-anywhere ${className}`}
     >
       <MermaidMarkdownContext.Provider value={renderMermaid}>
         <ReactMarkdown
@@ -220,6 +232,13 @@ export function SafeMarkdown({
               }
               const resolvedHref = resolveMarkdownUrl(href, baseUrl);
               if (!resolvedHref) return <span>{children}</span>;
+              const sessionLinkHref =
+                linkMode === "repositoryFiles" ? newSessionLinkHref(href) : null;
+              if (sessionLinkHref) {
+                return (
+                  <NewSessionMarkdownLink href={sessionLinkHref}>{children}</NewSessionMarkdownLink>
+                );
+              }
               if (linkMode === "repositoryFiles" && isRepositoryFileHref(href)) {
                 return (
                   <RepositoryFileMarkdownLink href={href} {...props}>
@@ -273,11 +292,11 @@ export function SafeMarkdown({
             ol: MarkdownOrderedList,
             // Blockquotes
             blockquote: MarkdownBlockquote,
-            // Tables: break-words resets the inherited overflow-wrap:anywhere, which would
+            // Tables: wrap-break-word resets the inherited overflow-wrap:anywhere, which would
             // let auto layout shrink columns to one character; wide tables scroll instead.
             table: ({ children, ...props }: ComponentPropsWithoutRef<"table">) => (
               <div className="max-w-full overflow-x-auto">
-                <table className="min-w-full border-collapse text-sm break-words" {...props}>
+                <table className="min-w-full border-collapse text-sm wrap-break-word" {...props}>
                   {children}
                 </table>
               </div>

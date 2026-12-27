@@ -1,3 +1,4 @@
+import { TEST_MODELS } from "@open-inspect/shared/models";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type {
   Env,
@@ -15,11 +16,14 @@ vi.mock("../src/github-auth", async (importOriginal) => ({
   generateInstallationToken: vi.fn().mockResolvedValue("test-installation-token"),
   postReaction: vi.fn().mockResolvedValue(true),
   checkSenderPermission: vi.fn().mockResolvedValue({ hasPermission: true }),
+  postCommitStatus: vi.fn().mockResolvedValue(201),
+  readLatestCommitStatus: vi.fn().mockResolvedValue(null),
+  fetchPullRequest: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock("../src/utils/integration-config", () => ({
   getGitHubConfig: vi.fn().mockResolvedValue({
-    model: "anthropic/claude-haiku-4-5",
+    model: TEST_MODELS.default,
     harness: "opencode",
     reasoningEffort: null,
     autoReviewOnOpen: true,
@@ -31,12 +35,13 @@ vi.mock("../src/utils/integration-config", () => ({
 }));
 
 const defaultConfig: ResolvedGitHubConfig = {
-  model: "anthropic/claude-haiku-4-5",
+  model: TEST_MODELS.default,
   harness: "opencode",
   reasoningEffort: null,
   autoReviewOnOpen: true,
   enabledRepos: null,
   allowedTriggerUsers: null,
+  additionalTriggerUsers: [],
   codeReviewInstructions: null,
   commentActionInstructions: null,
 };
@@ -47,8 +52,16 @@ import {
   handleIssueComment,
   handleReviewComment,
   isReviewRequestedForBot,
+  reviewRequestLogins,
 } from "../src/handlers";
-import { generateInstallationToken, postReaction, checkSenderPermission } from "../src/github-auth";
+import {
+  generateInstallationToken,
+  postReaction,
+  checkSenderPermission,
+  postCommitStatus,
+  readLatestCommitStatus,
+  fetchPullRequest,
+} from "../src/github-auth";
 import { reviewCommentPayloadSchema } from "../src/payload-schemas";
 import { getGitHubConfig } from "../src/utils/integration-config";
 
@@ -62,6 +75,8 @@ function createMockLogger(): Logger {
   };
 }
 
+const SUPERSEDE_URL = "https://internal/github/reviews/supersede";
+
 function createMockEnv(): Env {
   const controlPlaneFetch = vi.fn().mockImplementation((url: string) => {
     if (url.startsWith("https://internal/github/route?")) {
@@ -74,7 +89,7 @@ function createMockEnv(): Env {
     }
     if (url === "https://internal/model-preferences?strict=true") {
       return Promise.resolve(
-        Response.json({ enabledModels: ["anthropic/claude-haiku-4-5", "openai/gpt-5.6-sol"] })
+        Response.json({ enabledModels: [TEST_MODELS.default, "openai/gpt-5.6-sol"] })
       );
     }
     if (url === "https://internal/sessions") {
@@ -82,6 +97,11 @@ function createMockEnv(): Env {
         new Response(JSON.stringify({ sessionId: "session-123", status: "created" }), {
           status: 200,
         })
+      );
+    }
+    if (url === SUPERSEDE_URL) {
+      return Promise.resolve(
+        Response.json({ cancelledSessionIds: [], cancelPendingSessionIds: [] })
       );
     }
     if (/\/sessions\/.+\/prompt$/.test(url)) {
@@ -96,7 +116,7 @@ function createMockEnv(): Env {
     GITHUB_KV: { get: vi.fn(), put: vi.fn() },
     CONTROL_PLANE: { fetch: controlPlaneFetch },
     DEPLOYMENT_NAME: "test",
-    DEFAULT_MODEL: "anthropic/claude-haiku-4-5",
+    DEFAULT_MODEL: TEST_MODELS.default,
     GITHUB_BOT_USERNAME: "test-bot[bot]",
     GITHUB_APP_ID: "12345",
     GITHUB_APP_PRIVATE_KEY: "test-key",
@@ -109,6 +129,13 @@ function createMockEnv(): Env {
 
 function getControlPlaneFetch(env: Env) {
   return (env.CONTROL_PLANE as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+}
+
+/** Control-plane calls after the model-preferences read that every launch starts with. */
+function sessionFlowCalls(env: Env) {
+  return getControlPlaneFetch(env).mock.calls.filter(
+    ([url]) => !String(url).startsWith("https://internal/model-preferences")
+  );
 }
 
 function mockControlPlaneResponse(
@@ -187,6 +214,11 @@ const issueCommentPayload: IssueCommentPayload = {
   sender: { login: "bob", id: 1002, avatar_url: "https://avatars.githubusercontent.com/u/1002" },
 };
 
+const reviewCommandPayload: IssueCommentPayload = {
+  ...issueCommentPayload,
+  comment: { id: 101, body: "@test-bot[bot] review", user: { login: "bob" } },
+};
+
 const reviewCommentPayload: ReviewCommentPayload = {
   action: "created",
   pull_request: {
@@ -212,6 +244,12 @@ beforeEach(() => {
   vi.mocked(generateInstallationToken).mockResolvedValue("test-installation-token");
   vi.mocked(postReaction).mockResolvedValue(true);
   vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: true });
+  vi.mocked(postCommitStatus).mockResolvedValue(201);
+  vi.mocked(readLatestCommitStatus).mockResolvedValue(null);
+  vi.mocked(fetchPullRequest).mockResolvedValue({
+    ...reviewRequestedPayload.pull_request,
+    state: "open",
+  });
   vi.mocked(getGitHubConfig).mockResolvedValue({ ...defaultConfig });
 });
 
@@ -253,7 +291,7 @@ describe.each(routedHandlers)("GitHub routing: $name", ({ run, senderId }) => {
     expect(await run(env, createMockLogger())).toMatchObject({ outcome: "processed" });
 
     const cpFetch = getControlPlaneFetch(env);
-    const [url, init] = cpFetch.mock.calls[0];
+    const [url, init] = sessionFlowCalls(env)[0];
     const routeUrl = new URL(url);
     expect(routeUrl.origin + routeUrl.pathname).toBe("https://internal/github/route");
     expect(Object.fromEntries(routeUrl.searchParams)).toEqual({
@@ -301,7 +339,7 @@ describe.each(routedHandlers)("GitHub routing: $name", ({ run, senderId }) => {
     mockControlPlaneResponse(env, /\/github\/route\?/, respond);
 
     await expect(run(env, createMockLogger())).rejects.toThrow();
-    expect(getControlPlaneFetch(env)).toHaveBeenCalledTimes(1);
+    expect(sessionFlowCalls(env)).toHaveLength(1);
   });
 
   it("runs the allowlist before routing, target resolution, and reactions", async () => {
@@ -332,7 +370,7 @@ describe("GitHub routing", () => {
     await handleReviewRequested(env, createMockLogger(), payload, "trace-renamed");
 
     const cpFetch = getControlPlaneFetch(env);
-    expect(new URL(cpFetch.mock.calls[0][0]).searchParams.get("repositoryId")).toBe("99");
+    expect(new URL(sessionFlowCalls(env)[0][0]).searchParams.get("repositoryId")).toBe("99");
     expect(sessionCreateBody(cpFetch)).toMatchObject({
       repoName: "renamed-widgets",
       teamId: "team_pr",
@@ -411,6 +449,57 @@ describe.each([
   );
 
   it.each([
+    {
+      status: 400,
+      code: "provider_not_connected",
+      error: 'Model "noop/default" needs Noop, which is not connected.',
+    },
+    {
+      status: 404,
+      code: "provider_selection_unavailable",
+      error: "Provider account not found. Choose another connection.",
+    },
+  ])("relays the control plane's $code message", async ({ status, code, error }) => {
+    const env = createMockEnv();
+    mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
+      Response.json({ error, code }, { status })
+    );
+    const githubFetch = vi.fn().mockResolvedValue(new Response("", { status: 201 }));
+    vi.stubGlobal("fetch", githubFetch);
+
+    expect(await run(env, createMockLogger())).toEqual({ outcome: "skipped", skip_reason: code });
+
+    expect(
+      getControlPlaneFetch(env).mock.calls.some(([url]) => String(url).endsWith("/prompt"))
+    ).toBe(false);
+    expect(JSON.parse(githubFetch.mock.calls[0][1].body).body).toBe(
+      `I couldn't start a session. ${error}`
+    );
+  });
+
+  it("relays a prompt refused because the model's provider is not connected", async () => {
+    const env = createMockEnv();
+    const error = 'Model "noop/default" needs Noop, which is not connected.';
+    mockControlPlaneResponse(env, /\/prompt$/, () =>
+      Response.json({ error, code: "provider_not_connected", provider: "noop" }, { status: 400 })
+    );
+    const githubFetch = vi.fn().mockResolvedValue(new Response("", { status: 201 }));
+    vi.stubGlobal("fetch", githubFetch);
+
+    expect(await run(env, createMockLogger())).toEqual({
+      outcome: "skipped",
+      skip_reason: "provider_not_connected",
+    });
+
+    const comments = githubFetch.mock.calls.filter(([url]) =>
+      String(url).endsWith("/issues/42/comments")
+    );
+    expect(comments.map(([, init]) => JSON.parse(init.body).body)).toEqual([
+      `I couldn't start a session. ${error}`,
+    ]);
+  });
+
+  it.each([
     { status: 403, code: "missing_permission" },
     { status: 403, code: "target_team_missing_grant" },
     { status: 409, code: "not_member" },
@@ -432,10 +521,105 @@ describe.each([
   });
 });
 
+describe.each(routedHandlers)("team-required refusals: $name", ({ run }) => {
+  it.each([
+    { teamId: null, via: "workspace" },
+    { teamId: null, via: "pull_request_session" },
+  ])("comments on the PR and skips when the $via route has no team", async (route) => {
+    const env = createMockEnv();
+    mockControlPlaneResponse(env, /\/github\/route\?/, () => Response.json(route));
+    mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
+      Response.json(
+        { error: "A team is required", code: "team_required", repository: "private/secondary" },
+        { status: 400 }
+      )
+    );
+    const githubFetch = vi.fn().mockResolvedValue(new Response("", { status: 201 }));
+    vi.stubGlobal("fetch", githubFetch);
+
+    expect(await run(env, createMockLogger())).toEqual({
+      outcome: "skipped",
+      skip_reason: "team_required",
+    });
+
+    const cpFetch = getControlPlaneFetch(env);
+    expect(sessionCreateBody(cpFetch).teamId).toBeNull();
+    expect(cpFetch.mock.calls.filter(([url]) => url === "https://internal/sessions")).toHaveLength(
+      1
+    );
+    expect(cpFetch.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+    expect(postReaction).toHaveBeenCalledTimes(1);
+    expect(githubFetch).toHaveBeenCalledTimes(1);
+    expect(githubFetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/acme/widgets/issues/42/comments",
+      expect.objectContaining({ method: "POST" })
+    );
+    const comment = JSON.parse(githubFetch.mock.calls[0][1].body).body;
+    expect(comment).toMatch(/requires every session to belong to a team/);
+    expect(comment).toContain("`acme/widgets`");
+    expect(comment).not.toContain("private/secondary");
+  });
+
+  it.each([403, 409, 500])(
+    "still throws for team_required with unexpected status %i",
+    async (status) => {
+      const env = createMockEnv();
+      mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
+        Response.json({ code: "team_required" }, { status })
+      );
+      const githubFetch = vi.fn();
+      vi.stubGlobal("fetch", githubFetch);
+
+      await expect(run(env, createMockLogger())).rejects.toThrow(
+        `Session creation failed: ${status}`
+      );
+      expect(githubFetch).not.toHaveBeenCalled();
+    }
+  );
+
+  it("still throws for an uncoded 400", async () => {
+    const env = createMockEnv();
+    mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
+      Response.json({ error: "Invalid request body" }, { status: 400 })
+    );
+    const githubFetch = vi.fn();
+    vi.stubGlobal("fetch", githubFetch);
+
+    await expect(run(env, createMockLogger())).rejects.toThrow("Session creation failed: 400");
+    expect(githubFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("team-required refusals: auto-review", () => {
+  it("throws without blaming the PR author in a comment", async () => {
+    const env = createMockEnv();
+    mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
+      Response.json({ error: "A team is required", code: "team_required" }, { status: 400 })
+    );
+    const githubFetch = vi.fn();
+    vi.stubGlobal("fetch", githubFetch);
+
+    await expect(
+      handlePullRequestOpened(
+        env,
+        createMockLogger(),
+        pullRequestOpenedPayload,
+        "trace-auto-team-required"
+      )
+    ).rejects.toThrow("Session creation failed: 400");
+
+    const cpFetch = getControlPlaneFetch(env);
+    expect(sessionCreateBody(cpFetch).teamId).toBeNull();
+    expect(cpFetch.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+    expect(githubFetch).not.toHaveBeenCalled();
+  });
+});
+
 describe.each([
   { status: 403, code: "not_member" },
   { status: 409, code: "target_team_missing_grant" },
   { status: 409, code: "team_archived" },
+  { status: 400, code: "team_required" },
 ])("refusal notifications: $code", ({ status, code }) => {
   it.each([
     {
@@ -604,14 +788,17 @@ describe.each([
     expect(comment).toContain("GitHub integration harness");
   });
 
-  it("applies a reasoning-only flag to the configured model without loading enabled models", async () => {
+  it("applies a reasoning-only flag to the configured model", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      model: TEST_MODELS.reasoning,
+    });
     const env = createMockEnv();
 
     await run(env, createMockLogger(), "@test-bot[bot] !reasoning high fix it");
 
-    expect(modelPreferencesFetched(env)).toBe(false);
     expect(sessionCreateBody(getControlPlaneFetch(env))).toMatchObject({
-      model: "anthropic/claude-haiku-4-5",
+      model: TEST_MODELS.reasoning,
       reasoningEffort: "high",
     });
   });
@@ -625,9 +812,8 @@ describe.each([
       "@test-bot[bot] explain what !model openai/gpt-5.6-sol does"
     );
 
-    expect(modelPreferencesFetched(env)).toBe(false);
     const cpFetch = getControlPlaneFetch(env);
-    expect(sessionCreateBody(cpFetch).model).toBe("anthropic/claude-haiku-4-5");
+    expect(sessionCreateBody(cpFetch).model).toBe(TEST_MODELS.default);
     expect(promptSendBody(cpFetch).content).toContain("!model openai/gpt-5.6-sol");
   });
 
@@ -642,7 +828,7 @@ describe.each([
       name: "unsupported reasoning",
       body: "@test-bot[bot] !reasoning low fix it",
       reason: "invalid_inline_flags",
-      message: "Reasoning effort `low` is not valid for `anthropic/claude-haiku-4-5`.",
+      message: `Reasoning effort \`low\` is not valid for \`${TEST_MODELS.default}\`.`,
     },
     {
       name: "a duplicate flag",
@@ -732,7 +918,7 @@ describe("handlePullRequestOpened", () => {
     );
 
     const cpFetch = getControlPlaneFetch(env);
-    expect(cpFetch).toHaveBeenCalledTimes(3);
+    expect(sessionFlowCalls(env)).toHaveLength(4);
 
     const sessionBody = sessionCreateBody(cpFetch);
     expect(sessionBody.repoOwner).toBe("acme");
@@ -778,7 +964,7 @@ describe("handlePullRequestOpened", () => {
       handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0")
     ).rejects.toThrow("Session creation failed: invalid response");
 
-    expect(cpFetch).toHaveBeenCalledTimes(2);
+    expect(sessionFlowCalls(env)).toHaveLength(2);
   });
 
   it("returns early for draft PRs", async () => {
@@ -827,6 +1013,68 @@ describe("handlePullRequestOpened", () => {
     });
     expect(sessionCreateBody(getControlPlaneFetch(env)).scmLogin).toBe("test-bot[bot]");
     expect(promptSendBody(getControlPlaneFetch(env)).content).toContain('"event": "COMMENT"');
+  });
+
+  it("approves a bot-authored PR when a separate reviewer App submits the review", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      allowedTriggerUsers: ["test-bot[bot]"],
+    });
+    const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "test-reviewer[bot]" };
+    const log = createMockLogger();
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
+      pull_request: {
+        ...pullRequestOpenedPayload.pull_request,
+        user: { login: "test-bot[bot]" },
+      },
+      sender: {
+        login: "test-bot[bot]",
+        id: 1004,
+        avatar_url: "https://avatars.githubusercontent.com/u/1004",
+      },
+    };
+
+    await handlePullRequestOpened(env, log, payload, "trace-0");
+
+    const content = promptSendBody(getControlPlaneFetch(env)).content;
+    // The reviewer App is not the PR's author, so GitHub accepts an approval.
+    expect(content).toContain('"event": "<APPROVE, REQUEST_CHANGES, or COMMENT>"');
+    expect(content).toContain("/sessions/$session_id/review-token");
+  });
+
+  it("still comments on a PR the reviewer App itself opened", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      allowedTriggerUsers: ["test-reviewer[bot]"],
+    });
+    const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "test-reviewer[bot]" };
+    const log = createMockLogger();
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
+      pull_request: {
+        ...pullRequestOpenedPayload.pull_request,
+        user: { login: "test-reviewer[bot]" },
+      },
+      sender: {
+        login: "test-reviewer[bot]",
+        id: 1005,
+        avatar_url: "https://avatars.githubusercontent.com/u/1005",
+      },
+    };
+
+    await handlePullRequestOpened(env, log, payload, "trace-0");
+
+    expect(promptSendBody(getControlPlaneFetch(env)).content).toContain('"event": "COMMENT"');
+  });
+
+  it("omits the reviewer token fetch when no reviewer App is configured", async () => {
+    const env = createMockEnv();
+    const log = createMockLogger();
+
+    await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
+
+    expect(promptSendBody(getControlPlaneFetch(env)).content).not.toContain("review-token");
   });
 
   it("rejects a bot-authored PR when the bot is not an allowed trigger user", async () => {
@@ -912,7 +1160,7 @@ describe("handlePullRequestOpened", () => {
   it("uses config.model instead of env.DEFAULT_MODEL", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
-      model: "anthropic/claude-opus-4-6",
+      model: TEST_MODELS.default,
     });
     const env = createMockEnv();
     const log = createMockLogger();
@@ -921,13 +1169,13 @@ describe("handlePullRequestOpened", () => {
 
     const cpFetch = getControlPlaneFetch(env);
     const sessionBody = sessionCreateBody(cpFetch);
-    expect(sessionBody.model).toBe("anthropic/claude-opus-4-6");
+    expect(sessionBody.model).toBe(TEST_MODELS.default);
   });
 
   it("passes reasoningEffort from config to session creation", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
-      model: "anthropic/claude-opus-4-6",
+      model: TEST_MODELS.reasoning,
       reasoningEffort: "high",
     });
     const env = createMockEnv();
@@ -938,6 +1186,30 @@ describe("handlePullRequestOpened", () => {
     const cpFetch = getControlPlaneFetch(env);
     const sessionBody = sessionCreateBody(cpFetch);
     expect(sessionBody.reasoningEffort).toBe("high");
+  });
+});
+
+describe("isReviewRequestedForBot", () => {
+  const requestFor = (login: string) => ({ requested_reviewer: { login } });
+
+  it("accepts the bot login and the configured reviewer App login", () => {
+    const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: " test-reviewer[bot] " } as Env;
+    const logins = reviewRequestLogins(env);
+
+    expect(isReviewRequestedForBot(requestFor("test-bot[bot]"), logins)).toBe(true);
+    expect(isReviewRequestedForBot(requestFor("test-reviewer[bot]"), logins)).toBe(true);
+    expect(isReviewRequestedForBot(requestFor("someone-else"), logins)).toBe(false);
+  });
+
+  it("accepts only the bot login when no reviewer App login is configured", () => {
+    for (const reviewer of [undefined, "", "   "]) {
+      const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: reviewer } as Env;
+      const logins = reviewRequestLogins(env);
+
+      expect(isReviewRequestedForBot(requestFor("test-bot[bot]"), logins)).toBe(true);
+      expect(isReviewRequestedForBot(requestFor("test-reviewer[bot]"), logins)).toBe(false);
+      expect(isReviewRequestedForBot(requestFor(""), logins)).toBe(false);
+    }
   });
 });
 
@@ -969,7 +1241,7 @@ describe("handleReviewRequested", () => {
     );
 
     const cpFetch = getControlPlaneFetch(env);
-    expect(cpFetch).toHaveBeenCalledTimes(4);
+    expect(sessionFlowCalls(env)).toHaveLength(5);
 
     // Verify session creation
     const sessionBody = sessionCreateBody(cpFetch);
@@ -1005,6 +1277,70 @@ describe("handleReviewRequested", () => {
         message_id: "msg-456",
       })
     );
+
+    // The new review claims its PR, actorless, after the session exists and before its prompt.
+    const urls = cpFetch.mock.calls.map(([url]) => String(url));
+    const supersedeAt = urls.indexOf(SUPERSEDE_URL);
+    expect(supersedeAt).toBeGreaterThan(urls.indexOf("https://internal/sessions"));
+    expect(urls.findIndex((url) => url.endsWith("/prompt"))).toBeGreaterThan(supersedeAt);
+    const supersede = cpFetch.mock.calls[supersedeAt][1] as RequestInit;
+    expect(new Headers(supersede.headers).has("X-OpenInspect-Actor")).toBe(false);
+    expect(JSON.parse(String(supersede.body))).toEqual({
+      sessionId: "session-123",
+      repositoryId: 99,
+      pullNumber: 42,
+    });
+  });
+
+  it.each(["review_superseded", "SESSION_NOT_PROMPTABLE"])(
+    "skips when a newer review displaced this one before its prompt (%s)",
+    async (code) => {
+      const env = createMockEnv();
+      mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+        Response.json({ error: "replaced", code }, { status: 409 })
+      );
+
+      await expect(
+        handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-replaced")
+      ).resolves.toEqual({ outcome: "skipped", skip_reason: "review_superseded" });
+    }
+  );
+
+  it("still fails on any other prompt refusal", async () => {
+    const env = createMockEnv();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "sandbox", code: "SANDBOX_RECOVERY_REQUIRED" }, { status: 409 })
+    );
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-other")
+    ).rejects.toThrow("Prompt delivery failed: 409");
+  });
+
+  it("still prompts when supersession is unavailable", async () => {
+    const env = createMockEnv();
+    const log = createMockLogger();
+    mockControlPlaneResponse(
+      env,
+      /^https:\/\/internal\/github\/reviews\/supersede$/,
+      () => new Response("unavailable", { status: 503 })
+    );
+
+    await expect(
+      handleReviewRequested(env, log, reviewRequestedPayload, "trace-unavailable")
+    ).resolves.toMatchObject({ outcome: "processed", session_id: "session-123" });
+    expect(log.warn).toHaveBeenCalledWith(
+      "review.supersession_failed",
+      expect.objectContaining({ session_id: "session-123" })
+    );
+  });
+
+  it("does not supersede for a mention session", async () => {
+    const env = createMockEnv();
+    await handleIssueComment(env, createMockLogger(), issueCommentPayload, "trace-mention");
+    expect(
+      getControlPlaneFetch(env).mock.calls.some(([url]) => String(url) === SUPERSEDE_URL)
+    ).toBe(false);
   });
 
   it("encodes nested repository owners in the reaction URL", async () => {
@@ -1039,6 +1375,33 @@ describe("handleReviewRequested", () => {
     expect(generateInstallationToken).not.toHaveBeenCalled();
     expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
     expect(log.debug).toHaveBeenCalledWith("handler.review_not_for_bot", expect.anything());
+  });
+
+  it("accepts a request aimed at the reviewer App's login when one is configured", async () => {
+    const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "test-reviewer[bot]" } as Env;
+    const log = createMockLogger();
+    const payload = {
+      ...reviewRequestedPayload,
+      requested_reviewer: { login: "test-reviewer[bot]" },
+    };
+
+    const result = await handleReviewRequested(env, log, payload, "trace-reviewer-login");
+
+    expect(result).not.toEqual({ outcome: "skipped", skip_reason: "review_not_for_bot" });
+    expect(generateInstallationToken).toHaveBeenCalled();
+  });
+
+  it("still rejects the reviewer App's login when none is configured", async () => {
+    const env = createMockEnv();
+    const log = createMockLogger();
+    const payload = {
+      ...reviewRequestedPayload,
+      requested_reviewer: { login: "test-reviewer[bot]" },
+    };
+
+    const result = await handleReviewRequested(env, log, payload, "trace-no-reviewer-login");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "review_not_for_bot" });
   });
 
   it("returns early if no reviewer specified", async () => {
@@ -1091,6 +1454,49 @@ describe("handleReviewRequested", () => {
   });
 });
 
+describe("review session marking", () => {
+  // Only a session marked as a review may mint the reviewer App's token, so a mention
+  // answered on the PR or in a review thread can never approve under that App.
+  it.each([
+    {
+      action: "review",
+      githubReview: true,
+      run: (env: Env) =>
+        handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-mark"),
+    },
+    {
+      action: "auto_review",
+      githubReview: true,
+      run: (env: Env) =>
+        handlePullRequestOpened(env, createMockLogger(), pullRequestOpenedPayload, "trace-mark"),
+    },
+    {
+      action: "review command",
+      githubReview: true,
+      run: (env: Env) =>
+        handleIssueComment(env, createMockLogger(), reviewCommandPayload, "trace-mark"),
+    },
+    {
+      action: "comment",
+      githubReview: false,
+      run: (env: Env) =>
+        handleIssueComment(env, createMockLogger(), issueCommentPayload, "trace-mark"),
+    },
+    {
+      action: "review_comment",
+      githubReview: false,
+      run: (env: Env) =>
+        handleReviewComment(env, createMockLogger(), reviewCommentPayload, "trace-mark"),
+    },
+  ])("marks a $action session githubReview=$githubReview", async ({ githubReview, run }) => {
+    const env = createMockEnv();
+
+    await run(env);
+
+    expect(sessionCreateBody(getControlPlaneFetch(env)).githubReview).toBe(githubReview);
+  });
+});
+
 describe("bot login matching", () => {
   const recasedBotLogin = "Test-Bot[bot]";
   const recasedBotSender = {
@@ -1105,9 +1511,46 @@ describe("bot login matching", () => {
     { login: "test-bot", forBot: false },
     { login: "someone-else", forBot: false },
   ])("routes a review request for $login to the bot: $forBot", ({ login, forBot }) => {
-    expect(isReviewRequestedForBot({ requested_reviewer: { login } }, "test-bot[bot]")).toBe(
+    expect(isReviewRequestedForBot({ requested_reviewer: { login } }, ["test-bot[bot]"])).toBe(
       forBot
     );
+  });
+
+  it("routes a review request for the reviewer App when its configured login differs in case", async () => {
+    const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "Test-Reviewer[bot]" } as Env;
+    const logins = reviewRequestLogins(env);
+    const payload = {
+      ...reviewRequestedPayload,
+      requested_reviewer: { login: "test-reviewer[bot]" },
+    };
+
+    expect(isReviewRequestedForBot(payload, logins)).toBe(true);
+    const result = await handleReviewRequested(env, createMockLogger(), payload, "trace-case");
+    expect(result).toMatchObject({ outcome: "processed", handler_action: "review" });
+  });
+
+  it("comments on a PR the reviewer App opened when its configured login differs in case", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      allowedTriggerUsers: ["test-reviewer[bot]"],
+    });
+    const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "Test-Reviewer[bot]" } as Env;
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
+      pull_request: {
+        ...pullRequestOpenedPayload.pull_request,
+        user: { login: "test-reviewer[bot]" },
+      },
+      sender: {
+        login: "test-reviewer[bot]",
+        id: 1005,
+        avatar_url: "https://avatars.githubusercontent.com/u/1005",
+      },
+    };
+
+    await handlePullRequestOpened(env, createMockLogger(), payload, "trace-case");
+
+    expect(promptSendBody(getControlPlaneFetch(env)).content).toContain('"event": "COMMENT"');
   });
 
   it("reviews when the requested reviewer differs from the bot login only in case", async () => {
@@ -1167,7 +1610,7 @@ describe("handleIssueComment", () => {
     );
 
     const cpFetch = getControlPlaneFetch(env);
-    expect(cpFetch).toHaveBeenCalledTimes(4);
+    expect(sessionFlowCalls(env)).toHaveLength(4);
 
     const sessionBody = sessionCreateBody(cpFetch);
     expect(sessionBody.scmLogin).toBe("bob");
@@ -1260,6 +1703,138 @@ describe("handleIssueComment", () => {
     expect(result).toEqual({ outcome: "skipped", skip_reason: "repo_not_enabled" });
     expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
     expect(log.debug).toHaveBeenCalledWith("handler.repo_not_enabled", expect.anything());
+  });
+});
+
+describe("review command", () => {
+  it("starts the review a review request starts", async () => {
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    vi.mocked(fetchPullRequest).mockResolvedValue({
+      ...reviewRequestedPayload.pull_request,
+      head: { ref: "feature/cache", sha: headSha },
+      state: "open",
+    });
+    const env: Env = { ...createMockEnv(), WEB_APP_URL: "https://app.example.com/" };
+    const log = createMockLogger();
+
+    const result = await handleIssueComment(env, log, reviewCommandPayload, "trace-cmd");
+
+    expect(result).toEqual({
+      outcome: "processed",
+      session_id: "session-123",
+      message_id: "msg-456",
+      handler_action: "review",
+    });
+    expect(fetchPullRequest).toHaveBeenCalledWith(
+      "test-installation-token",
+      "acme",
+      "widgets",
+      42,
+      "Open-Inspect"
+    );
+    expect(postReaction).toHaveBeenCalledWith(
+      "test-installation-token",
+      "https://api.github.com/repos/acme/widgets/issues/comments/101/reactions",
+      "eyes",
+      "Open-Inspect"
+    );
+    const cpFetch = getControlPlaneFetch(env);
+    expect(sessionCreateBody(cpFetch).title).toContain("Review PR #42");
+    expect(sessionCreateBody(cpFetch).githubReview).toBe(true);
+    const prompt = promptSendBody(cpFetch).content;
+    expect(prompt).toContain("You are reviewing Pull Request #42");
+    expect(prompt).toContain("gh pr diff 42");
+    // Its status sits on the head it reviews, and it supersedes the PR's previous review.
+    expect(postCommitStatus).toHaveBeenCalledWith(
+      "test-installation-token",
+      expect.objectContaining({ sha: headSha, state: "pending" }),
+      "Open-Inspect"
+    );
+    expect(cpFetch.mock.calls.some(([url]) => url === SUPERSEDE_URL)).toBe(true);
+  });
+
+  it.each(["@test-bot[bot] review", "/oi-review"])("starts a review from %j", async (body) => {
+    const env = createMockEnv();
+    const payload = { ...reviewCommandPayload, comment: { ...reviewCommandPayload.comment, body } };
+
+    const result = await handleIssueComment(env, createMockLogger(), payload, "trace-cmd");
+
+    expect(result).toMatchObject({ outcome: "processed", handler_action: "review" });
+    expect(sessionCreateBody(getControlPlaneFetch(env)).githubReview).toBe(true);
+  });
+
+  it("leaves a longer request to the comment flow", async () => {
+    const env = createMockEnv();
+    const body = "@test-bot[bot] review this please";
+    const payload = { ...reviewCommandPayload, comment: { ...reviewCommandPayload.comment, body } };
+
+    const result = await handleIssueComment(env, createMockLogger(), payload, "trace-cmd");
+
+    expect(result).toMatchObject({ handler_action: "comment" });
+    expect(fetchPullRequest).not.toHaveBeenCalled();
+  });
+
+  it("ignores a comment that is neither a command nor a mention", async () => {
+    const env = createMockEnv();
+    const payload = {
+      ...reviewCommandPayload,
+      comment: { ...reviewCommandPayload.comment, body: "/oi-review please" },
+    };
+
+    const result = await handleIssueComment(env, createMockLogger(), payload, "trace-cmd");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "no_mention" });
+    expect(generateInstallationToken).not.toHaveBeenCalled();
+  });
+
+  it.each(["@test-bot[bot] review", "/oi-review"])(
+    "ignores %j from the bot itself",
+    async (body) => {
+      const env = createMockEnv();
+      const payload: IssueCommentPayload = {
+        ...reviewCommandPayload,
+        comment: { ...reviewCommandPayload.comment, body },
+        sender: { login: "test-bot[bot]", id: 2001, avatar_url: "https://avatars/2001" },
+      };
+
+      const result = await handleIssueComment(env, createMockLogger(), payload, "trace-cmd");
+
+      expect(result).toEqual({ outcome: "skipped", skip_reason: "self_comment" });
+      expect(fetchPullRequest).not.toHaveBeenCalled();
+    }
+  );
+
+  it("skips a pull request that is no longer open", async () => {
+    vi.mocked(fetchPullRequest).mockResolvedValue({
+      ...reviewRequestedPayload.pull_request,
+      state: "closed",
+    });
+    const env = createMockEnv();
+
+    const result = await handleIssueComment(env, createMockLogger(), reviewCommandPayload, "t");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "pull_request_not_open" });
+    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
+  });
+
+  it("fails the delivery when the pull request cannot be read", async () => {
+    vi.mocked(fetchPullRequest).mockResolvedValue(null);
+    const env = createMockEnv();
+
+    await expect(
+      handleIssueComment(env, createMockLogger(), reviewCommandPayload, "t")
+    ).rejects.toThrow("pull request #42 could not be read");
+    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
+  });
+
+  it("still applies the sender allowlist", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({ ...defaultConfig, allowedTriggerUsers: [] });
+    const env = createMockEnv();
+
+    const result = await handleIssueComment(env, createMockLogger(), reviewCommandPayload, "t");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "sender_not_allowed" });
+    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
   });
 });
 
@@ -1408,7 +1983,7 @@ describe("error handling", () => {
     await handleReviewRequested(env, log, reviewRequestedPayload, "trace-reaction");
 
     // Session should still be created despite reaction failure
-    expect(getControlPlaneFetch(env)).toHaveBeenCalledTimes(4);
+    expect(sessionFlowCalls(env)).toHaveLength(5);
     expect(log.warn).toHaveBeenCalledWith("acknowledgment.failed", expect.any(Object));
   });
 });
@@ -1426,8 +2001,8 @@ describe("integration config", () => {
   it("uses config.model in session creation", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
-      model: "anthropic/claude-opus-4-6",
-      reasoningEffort: "low",
+      model: TEST_MODELS.reasoning,
+      reasoningEffort: "high",
     });
     const env = createMockEnv();
     const log = createMockLogger();
@@ -1436,8 +2011,8 @@ describe("integration config", () => {
 
     const cpFetch = getControlPlaneFetch(env);
     const sessionBody = sessionCreateBody(cpFetch);
-    expect(sessionBody.model).toBe("anthropic/claude-opus-4-6");
-    expect(sessionBody.reasoningEffort).toBe("low");
+    expect(sessionBody.model).toBe(TEST_MODELS.reasoning);
+    expect(sessionBody.reasoningEffort).toBe("high");
   });
 
   it("always sends a harness, defaulting to the built-in one when unconfigured", async () => {
@@ -1453,7 +2028,7 @@ describe("integration config", () => {
   it("sends the configured harness for every session-creating trigger", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
-      model: "anthropic/claude-opus-4-6",
+      model: TEST_MODELS.default,
       harness: "claude",
     });
     const env = createMockEnv();
@@ -1569,7 +2144,7 @@ describe("integration config", () => {
       skip_reason: "harness_model_incompatible",
     });
 
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
+    expect(sessionFlowCalls(env)).toHaveLength(0);
     expect(postReaction).not.toHaveBeenCalled();
     expect(githubFetch).toHaveBeenCalledTimes(1);
     expect(githubFetch).toHaveBeenCalledWith(
@@ -1588,7 +2163,7 @@ describe("integration config", () => {
     // Fail-closed defaults (enabledRepos: [], autoReviewOnOpen: false) cause the
     // handler to return early — no session created, no webhook processed.
     vi.mocked(getGitHubConfig).mockResolvedValue({
-      model: "anthropic/claude-haiku-4-5",
+      model: TEST_MODELS.default,
       harness: "opencode",
       reasoningEffort: null,
       autoReviewOnOpen: false,
@@ -1617,7 +2192,7 @@ describe("integration config", () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
       enabledRepos: null,
-      model: "anthropic/claude-haiku-4-5",
+      model: TEST_MODELS.default,
     });
     const env = createMockEnv();
     const log = createMockLogger();
@@ -1625,8 +2200,7 @@ describe("integration config", () => {
     await handleReviewRequested(env, log, reviewRequestedPayload, "trace-null");
 
     // Should proceed normally — null means all repos allowed
-    const cpFetch = getControlPlaneFetch(env);
-    expect(cpFetch).toHaveBeenCalledTimes(4);
+    expect(sessionFlowCalls(env)).toHaveLength(5);
   });
 
   it("rejects sender not in allowedTriggerUsers (handleIssueComment)", async () => {
@@ -1660,7 +2234,7 @@ describe("integration config", () => {
     await handleIssueComment(env, log, issueCommentPayload, "trace-allowed");
 
     // bob matches → proceeds to session creation
-    expect(getControlPlaneFetch(env)).toHaveBeenCalledTimes(4);
+    expect(sessionFlowCalls(env)).toHaveLength(4);
   });
 
   it("empty allowedTriggerUsers rejects all senders (handleReviewRequested)", async () => {
@@ -1720,6 +2294,80 @@ describe("integration config", () => {
       "handler.permission_check_failed",
       expect.objectContaining({ sender: "bob", repo: "acme/widgets" })
     );
+  });
+
+  // GitHub reports a GitHub App's collaborator permission as `none`, so the write-access check
+  // alone never admits the App's own pull requests.
+  const appOpenedPayload: PullRequestOpenedPayload = {
+    ...pullRequestOpenedPayload,
+    pull_request: { ...pullRequestOpenedPayload.pull_request, user: { login: "test-bot[bot]" } },
+    sender: {
+      login: "test-bot[bot]",
+      id: 2002,
+      avatar_url: "https://avatars.githubusercontent.com/in/1",
+    },
+  };
+
+  it("rejects the App's own pull request in write-access mode when it is not listed", async () => {
+    vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: false });
+    const env = createMockEnv();
+    const log = createMockLogger();
+
+    const result = await handlePullRequestOpened(env, log, appOpenedPayload, "trace-app-unlisted");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "sender_insufficient_permission" });
+    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
+  });
+
+  it("reviews the App's own pull request when it is an additional trigger user", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      additionalTriggerUsers: ["Test-Bot[bot]"],
+    });
+    vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: false });
+    const env = createMockEnv();
+    const log = createMockLogger();
+
+    const result = await handlePullRequestOpened(env, log, appOpenedPayload, "trace-app-listed");
+
+    expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
+    expect(checkSenderPermission).not.toHaveBeenCalled();
+  });
+
+  it("still checks write access for senders who are not additional trigger users", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      additionalTriggerUsers: ["test-bot[bot]"],
+    });
+    vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: false });
+    const env = createMockEnv();
+    const log = createMockLogger();
+
+    const result = await handleIssueComment(env, log, issueCommentPayload, "trace-add-other");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "sender_insufficient_permission" });
+    expect(checkSenderPermission).toHaveBeenCalledWith(
+      "test-installation-token",
+      "acme",
+      "widgets",
+      "bob",
+      expect.any(String)
+    );
+  });
+
+  it("ignores additional trigger users under an explicit allowlist", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      allowedTriggerUsers: ["someone-else"],
+      additionalTriggerUsers: ["test-bot[bot]"],
+    });
+    const env = createMockEnv();
+    const log = createMockLogger();
+
+    const result = await handlePullRequestOpened(env, log, appOpenedPayload, "trace-add-al");
+
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "sender_not_allowed" });
+    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
   });
 
   it("handlePullRequestOpened rejects sender not in allowedTriggerUsers", async () => {
@@ -2154,6 +2802,27 @@ describe("default environment targets", () => {
     expect(checkSenderPermission).not.toHaveBeenCalled();
   });
 
+  it("additional trigger users launch environments without per-repo permission checks", async () => {
+    vi.mocked(getGitHubConfig).mockResolvedValue({
+      ...defaultConfig,
+      additionalTriggerUsers: ["alice"],
+    });
+    vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: false });
+    const env = createMockEnv();
+    const log = createMockLogger();
+    mockSessionTarget(env, {
+      metadata: { defaultEnvironmentId: "env_abc" },
+      environment: fullstackEnvironment,
+    });
+
+    const result = await handleReviewRequested(env, log, reviewRequestedPayload, "trace-env-add");
+
+    expect(result).toMatchObject({ outcome: "processed" });
+    const sessionBody = sessionCreateBody(getControlPlaneFetch(env));
+    expect(sessionBody.environmentId).toBe("env_abc");
+    expect(checkSenderPermission).not.toHaveBeenCalled();
+  });
+
   it("falls back to the repo when the environment no longer exists", async () => {
     const env = createMockEnv();
     const log = createMockLogger();
@@ -2235,5 +2904,212 @@ describe("default environment targets", () => {
 
     const sessionBody = sessionCreateBody(getControlPlaneFetch(env));
     expect(sessionBody.environmentId).toBe("env_abc");
+  });
+});
+
+describe("review commit status", () => {
+  const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
+  const SESSION_URL = "https://app.example.com/session/session-123";
+  const reviewPayload: ReviewRequestedPayload = {
+    ...reviewRequestedPayload,
+    pull_request: {
+      ...reviewRequestedPayload.pull_request,
+      head: { ...reviewRequestedPayload.pull_request.head, sha: HEAD_SHA },
+    },
+  };
+
+  function envWithWebApp(): Env {
+    return { ...createMockEnv(), WEB_APP_URL: "https://app.example.com/" };
+  }
+
+  it("writes pending before superseding and hands its commit to the prompt", async () => {
+    const env = envWithWebApp();
+    const cpFetch = getControlPlaneFetch(env);
+    let supersededBeforePending: boolean | undefined;
+    vi.mocked(postCommitStatus).mockImplementation(async () => {
+      supersededBeforePending = cpFetch.mock.calls.some(([url]) => url === SUPERSEDE_URL);
+      return 201;
+    });
+
+    await handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-status");
+
+    expect(postCommitStatus).toHaveBeenCalledWith(
+      "test-installation-token",
+      {
+        repositoryPath: "acme/widgets",
+        sha: HEAD_SHA,
+        state: "pending",
+        context: "open-inspect/review",
+        description: "Review in progress",
+        targetUrl: SESSION_URL,
+      },
+      "Open-Inspect"
+    );
+    expect(supersededBeforePending).toBe(false);
+    const promptBody = findCallBody(cpFetch, /\/sessions\/session-123\/prompt$/);
+    expect(promptBody.callbackContext).toEqual({
+      source: "github_review",
+      repositoryId: 99,
+      repoOwner: "acme",
+      repoName: "widgets",
+      headSha: HEAD_SHA,
+    });
+  });
+
+  it("writes the status for an auto-review too", async () => {
+    const env = envWithWebApp();
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
+      pull_request: {
+        ...pullRequestOpenedPayload.pull_request,
+        head: { ...pullRequestOpenedPayload.pull_request.head, sha: HEAD_SHA },
+      },
+    };
+
+    await handlePullRequestOpened(env, createMockLogger(), payload, "trace-auto");
+
+    expect(postCommitStatus).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "pending", sha: HEAD_SHA }),
+      expect.any(String)
+    );
+  });
+
+  it("prompts without a callback when the pending write is refused", async () => {
+    const env = envWithWebApp();
+    vi.mocked(postCommitStatus).mockResolvedValue(403);
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-no-permission")
+    ).resolves.toMatchObject({ outcome: "processed" });
+
+    const promptBody = findCallBody(getControlPlaneFetch(env), /\/sessions\/session-123\/prompt$/);
+    expect(promptBody).not.toHaveProperty("callbackContext");
+  });
+
+  it("writes no status without a web app URL", async () => {
+    await handleReviewRequested(createMockEnv(), createMockLogger(), reviewPayload, "trace-off");
+
+    expect(postCommitStatus).not.toHaveBeenCalled();
+  });
+
+  it("writes no status for a mention", async () => {
+    await handleIssueComment(envWithWebApp(), createMockLogger(), issueCommentPayload, "trace-m");
+
+    expect(postCommitStatus).not.toHaveBeenCalled();
+  });
+
+  it("fails its own status when the prompt is refused", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "sandbox", code: "SANDBOX_RECOVERY_REQUIRED" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-refused")
+    ).rejects.toThrow("Prompt delivery failed: 409");
+
+    expect(postCommitStatus).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "failure", description: "Review did not start" }),
+      expect.any(String)
+    );
+  });
+
+  it("leaves a newer review's status alone when the prompt is refused", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "sandbox", code: "SANDBOX_RECOVERY_REQUIRED" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: "https://app.example.com/session/session-newer",
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-newer")
+    ).rejects.toThrow();
+
+    expect(postCommitStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a newer review's status on the same head when displaced", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "replaced", code: "review_superseded" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: "https://app.example.com/session/session-newer",
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-displaced")
+    ).resolves.toEqual({ outcome: "skipped", skip_reason: "review_superseded" });
+
+    expect(postCommitStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails its own status when displaced by a review of another head", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "replaced", code: "review_superseded" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-other-head")
+    ).resolves.toEqual({ outcome: "skipped", skip_reason: "review_superseded" });
+
+    expect(postCommitStatus).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "failure", description: "Review did not start" }),
+      expect.any(String)
+    );
+  });
+
+  it("fails its own status when the prompt request errors before an answer", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () => {
+      throw new Error("network down");
+    });
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-network")
+    ).rejects.toThrow("network down");
+
+    expect(postCommitStatus).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "failure" }),
+      expect.any(String)
+    );
+  });
+
+  it("keeps a status the prompt's own completion already replaced", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () => {
+      throw new Error("response lost");
+    });
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "success",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-late")
+    ).rejects.toThrow("response lost");
+
+    expect(postCommitStatus).toHaveBeenCalledTimes(1);
   });
 });

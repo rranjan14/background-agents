@@ -1,4 +1,5 @@
 import { ManagedMcpGatewayFixture } from "./test/fixtures/managed-mcp-gateway";
+import { OAuthClientMetadataFixture } from "./test/fixtures/oauth-client-metadata";
 import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import path from "path";
@@ -41,6 +42,7 @@ export default defineConfig({
     cloudflareTest(async () => {
       const migrations = await readD1Migrations(migrationsPath);
       const mcpFixture = new ManagedMcpGatewayFixture();
+      const oauthClients = new OAuthClientMetadataFixture();
       let mcpExchangeStarted = false;
       let releaseMcpExchange: (() => void) | undefined;
 
@@ -55,6 +57,7 @@ export default defineConfig({
           compatibilityFlags: ["nodejs_compat"],
           async outboundService(request: Request) {
             const url = new URL(request.url);
+            if (oauthClients.handles(url)) return oauthClients.fetch(request);
             if (url.origin === mcpFixture.origin) {
               if (url.pathname === "/__fixture/pause") {
                 mcpExchangeStarted = false;
@@ -211,7 +214,11 @@ export default defineConfig({
             MODAL_WORKSPACE: "test-workspace",
             SLACK_BOT_TOKEN: "xoxb-test-integration",
             WEB_APP_URL: "https://app.test.local",
+            // Every deployment sets the control plane's public URL; OAuth sign-in is built on it.
+            WORKER_URL: "https://test.local",
             APP_NAME: "Open-Inspect",
+            // TEST_MODELS run on the noop provider; the test setup connects it.
+            ENABLE_NOOP_PROVIDER: "true",
             TEST_MIGRATIONS: migrations,
           },
         },
@@ -220,6 +227,14 @@ export default defineConfig({
   ],
   test: {
     include: ["test/integration/**/*.test.ts"],
+    // vitest 5 hands each new worker a "warm modules" snapshot of the file's
+    // import graph. With the fs module cache on, every entry points at a cached
+    // file on disk, and @cloudflare/vitest-plugin inlines each file's code into
+    // one websocket message. For this package that message is about 34 MB, over
+    // workerd's 32 MiB limit, so every test file after a worker's first fails
+    // with "WebSocket protocol error 1009: Message is too large". Without the
+    // fs cache the snapshot carries no inlined code and stays small.
+    fsModuleCache: false,
     setupFiles: ["test/integration/apply-migrations.ts"],
     onUnhandledError(error) {
       // Better Auth implements redirects and invalid-token responses as thrown

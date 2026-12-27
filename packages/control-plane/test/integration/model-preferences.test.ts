@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { DEFAULT_ENABLED_MODELS } from "@open-inspect/shared/models";
-import { cleanD1Tables } from "./cleanup";
+import { cleanD1TablesWithoutProviders } from "./cleanup";
 import { serviceFetch } from "./helpers";
 
 async function seedPreferences(enabledModels: unknown): Promise<void> {
@@ -34,7 +34,7 @@ function patchPreferences(changes: Array<{ modelId: string; enabled: boolean }>)
 }
 
 describe("Model preferences API", () => {
-  beforeEach(cleanD1Tables);
+  beforeEach(cleanD1TablesWithoutProviders);
 
   it("rejects legacy PUT writes without replacing preferences", async () => {
     const stored = ["anthropic/claude-sonnet-4-6"];
@@ -55,7 +55,12 @@ describe("Model preferences API", () => {
     const response = await serviceFetch("https://test.local/model-preferences");
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ enabledModels: DEFAULT_ENABLED_MODELS, revision: 0 });
+    expect(await response.json()).toEqual({
+      enabledModels: DEFAULT_ENABLED_MODELS,
+      revision: 0,
+      connectedProviders: [],
+      providerConnections: [],
+    });
   });
 
   it("returns an authoritative snapshot for strict reads", async () => {
@@ -64,7 +69,12 @@ describe("Model preferences API", () => {
     const response = await serviceFetch("https://test.local/model-preferences?strict=true");
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ enabledModels: ["openai/gpt-5.4"], revision: 1 });
+    expect(await response.json()).toEqual({
+      enabledModels: ["openai/gpt-5.4"],
+      revision: 1,
+      connectedProviders: [],
+      providerConnections: [],
+    });
   });
 
   it("filters removed models without changing the stored row", async () => {
@@ -77,6 +87,8 @@ describe("Model preferences API", () => {
     expect(await response.json()).toEqual({
       enabledModels: ["openai/gpt-5.4", "anthropic/claude-sonnet-4-6"],
       revision: 1,
+      connectedProviders: [],
+      providerConnections: [],
     });
     expect(await getStoredModels()).toEqual(stored);
   });
@@ -89,6 +101,8 @@ describe("Model preferences API", () => {
     expect(await response.json()).toEqual({
       enabledModels: ["openai/gpt-5.4", "anthropic/claude-sonnet-4-6"],
       revision: 1,
+      connectedProviders: [],
+      providerConnections: [],
     });
   });
 
@@ -97,7 +111,12 @@ describe("Model preferences API", () => {
 
     const response = await serviceFetch("https://test.local/model-preferences");
 
-    expect(await response.json()).toEqual({ enabledModels: DEFAULT_ENABLED_MODELS, revision: 1 });
+    expect(await response.json()).toEqual({
+      enabledModels: DEFAULT_ENABLED_MODELS,
+      revision: 1,
+      connectedProviders: [],
+      providerConnections: [],
+    });
   });
 
   it("returns defaults for a malformed stored value", async () => {
@@ -106,7 +125,12 @@ describe("Model preferences API", () => {
     const response = await serviceFetch("https://test.local/model-preferences");
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ enabledModels: DEFAULT_ENABLED_MODELS, revision: 1 });
+    expect(await response.json()).toEqual({
+      enabledModels: DEFAULT_ENABLED_MODELS,
+      revision: 1,
+      connectedProviders: [],
+      providerConnections: [],
+    });
   });
 
   it("applies atomic model membership changes and increments the revision", async () => {
@@ -125,10 +149,10 @@ describe("Model preferences API", () => {
   });
 
   it("starts an atomic update from defaults when no row exists", async () => {
-    const response = await patchPreferences([{ modelId: "opencode/kimi-k2.5", enabled: true }]);
+    const response = await patchPreferences([{ modelId: "opencode/kimi-k3", enabled: true }]);
 
     expect(response.status).toBe(200);
-    expect(await getStoredModels()).toEqual([...DEFAULT_ENABLED_MODELS, "opencode/kimi-k2.5"]);
+    expect(await getStoredModels()).toEqual([...DEFAULT_ENABLED_MODELS, "opencode/kimi-k3"]);
     expect(await getStoredRevision()).toBe(1);
   });
 
@@ -159,10 +183,10 @@ describe("Model preferences API", () => {
   it("repairs malformed storage from defaults while applying an update", async () => {
     await seedPreferences({ model: "openai/gpt-5.4" });
 
-    const response = await patchPreferences([{ modelId: "opencode/kimi-k2.5", enabled: true }]);
+    const response = await patchPreferences([{ modelId: "opencode/kimi-k3", enabled: true }]);
 
     expect(response.status).toBe(200);
-    expect(await getStoredModels()).toEqual([...DEFAULT_ENABLED_MODELS, "opencode/kimi-k2.5"]);
+    expect(await getStoredModels()).toEqual([...DEFAULT_ENABLED_MODELS, "opencode/kimi-k3"]);
   });
 
   it("rejects invalid, legacy, duplicate, and empty change lists atomically", async () => {

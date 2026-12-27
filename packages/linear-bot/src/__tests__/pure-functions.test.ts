@@ -82,16 +82,25 @@ describe("matchExplicitRepo", () => {
 
 describe("extractModelFromLabels", () => {
   it.each([
-    ["haiku", "anthropic/claude-haiku-4-5"],
-    ["sonnet", "anthropic/claude-sonnet-4-5"],
-    ["opus", "anthropic/claude-opus-4-5"],
+    ["haiku", "anthropic/claude-haiku-5-5"],
+    ["sonnet", "anthropic/claude-sonnet-5-5"],
+    ["opus", "anthropic/claude-opus-5-5"],
     ["fable", "anthropic/claude-fable-5-1"],
   ])("returns the configured model for the model:%s alias", (alias, expected) => {
     expect(extractModelFromLabels([{ name: `model:${alias}` }])).toBe(expected);
   });
 
+  it.each([
+    "amazon-bedrock/global.amazon.nova-2-lite-v1:0",
+    "amazon-bedrock/amazon.nova-pro-v1:0",
+    "amazon-bedrock/global.amazon.ergo-1.0",
+  ])("returns the Bedrock model for a model:%s label despite its ':' and '.'", (model) => {
+    expect(extractModelFromLabels([{ name: `model:${model}` }])).toBe(model);
+    expect(extractModelFromLabels([{ name: `Model:${model.toUpperCase()}` }])).toBe(model);
+  });
+
   it("returns model for case-insensitive label", () => {
-    expect(extractModelFromLabels([{ name: "Model:Sonnet" }])).toBe("anthropic/claude-sonnet-4-5");
+    expect(extractModelFromLabels([{ name: "Model:Sonnet" }])).toBe("anthropic/claude-sonnet-5-5");
   });
 
   const versionedModelLabels = VALID_MODELS.flatMap((model) => {
@@ -209,7 +218,7 @@ describe("resolveSessionAgentSettings", () => {
 
   it("uses integration model when overrides are disabled", () => {
     const result = resolveSessionAgentSettings({
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: "anthropic/claude-sonnet-4-6",
       configReasoningEffort: "high",
       allowUserPreferenceOverride: false,
@@ -224,7 +233,7 @@ describe("resolveSessionAgentSettings", () => {
 
   it("applies user preference when enabled", () => {
     const result = resolveSessionAgentSettings({
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: "anthropic/claude-sonnet-4-6",
       configReasoningEffort: null,
       allowUserPreferenceOverride: true,
@@ -239,7 +248,7 @@ describe("resolveSessionAgentSettings", () => {
 
   it("does not let config effort override user effort when user model wins", () => {
     const result = resolveSessionAgentSettings({
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: "anthropic/claude-sonnet-4-6",
       configReasoningEffort: "low",
       allowUserPreferenceOverride: true,
@@ -254,7 +263,7 @@ describe("resolveSessionAgentSettings", () => {
 
   it("applies label override over user preference when enabled", () => {
     const result = resolveSessionAgentSettings({
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: null,
       configReasoningEffort: null,
       allowUserPreferenceOverride: true,
@@ -270,7 +279,7 @@ describe("resolveSessionAgentSettings", () => {
 
   it("falls back to model default reasoning effort when invalid", () => {
     const result = resolveSessionAgentSettings({
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: "anthropic/claude-opus-4-6",
       configReasoningEffort: "xhigh",
       allowUserPreferenceOverride: true,
@@ -284,7 +293,7 @@ describe("resolveSessionAgentSettings", () => {
 
   it("uses config reasoning effort when config model is selected", () => {
     const result = resolveSessionAgentSettings({
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: "anthropic/claude-opus-4-6",
       configReasoningEffort: "max",
       allowUserPreferenceOverride: false,
@@ -298,7 +307,7 @@ describe("resolveSessionAgentSettings", () => {
 
   describe("harness", () => {
     const base = {
-      envDefaultModel: "anthropic/claude-haiku-4-5",
+      envDefaultModel: "anthropic/claude-haiku-5-5",
       configModel: null,
       configReasoningEffort: null,
       allowUserPreferenceOverride: true,

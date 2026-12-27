@@ -23,7 +23,8 @@ import { signedControlPlaneFetch } from "./internal-auth";
 import { enrollLinearActor } from "./actor-enrollment";
 import { createLogger } from "./logger";
 import { makePlan } from "./plan";
-import { extractModelFromLabels, resolveSessionAgentSettings } from "./model-resolution";
+import { extractModelFromLabels, resolveConnectedSessionAgentSettings } from "./model-resolution";
+import { getModelAvailability } from "./model-availability";
 import {
   resolveSessionTarget,
   resolveStoredSessionTarget,
@@ -36,10 +37,17 @@ import {
 import { getUserPreferences, lookupIssueSession, storeIssueSession } from "./kv-store";
 import {
   createSession,
+  describePromptRefusal,
   describeSessionCreateFailure,
   resolveLinearTeamBinding,
 } from "./launch-admission";
-import { buildFollowUpPrompt, buildPrompt, buildPromptContextPrompt } from "./prompts";
+import {
+  buildFollowUpPrompt,
+  buildPrompt,
+  buildPromptContextPrompt,
+  compactPromptContextSubIssues,
+  omitPromptContextSubIssues,
+} from "./prompts";
 
 const log = createLogger("handler");
 
@@ -441,9 +449,12 @@ async function handleFollowUp(
       body: `Follow-up sent to existing session.\n\n[View session](${env.WEB_APP_URL}/session/${existingSession.sessionId})`,
     });
   } else {
+    const refusal = describePromptRefusal(await promptRes.text().catch(() => ""));
     await emitAgentActivity(client, agentSessionId, {
       type: "error",
-      body: "Failed to send follow-up to the existing session.",
+      body: refusal
+        ? `${refusal} The follow-up was not sent.`
+        : "Failed to send follow-up to the existing session.",
     });
   }
 
@@ -565,13 +576,43 @@ async function handleNewSession(
     return;
   }
 
+  const instructionsSuffix = integrationConfig.issueSessionInstructions
+    ? `\n\n## Additional Instructions\n\n${integrationConfig.issueSessionInstructions}`
+    : "";
   // Prefer Linear's promptContext (includes issue, comments, guidance)
-  let prompt = webhook.promptContext
-    ? buildPromptContextPrompt(webhook.promptContext)
-    : buildPrompt(issue, issueDetails, instructionComment, clarificationReply);
+  let prompt =
+    (webhook.promptContext
+      ? buildPromptContextPrompt(webhook.promptContext)
+      : buildPrompt(
+          issue,
+          issueDetails,
+          instructionComment,
+          clarificationReply,
+          webhook.appUserId
+        )) + instructionsSuffix;
 
-  if (integrationConfig.issueSessionInstructions) {
-    prompt += `\n\n## Additional Instructions\n\n${integrationConfig.issueSessionInstructions}`;
+  // Linear lists every sub-issue of the issue and its parent; under a large
+  // parent that listing alone overflows. Shrink it to one line per sub-issue,
+  // then to a count, keeping the issue, comments and parent description.
+  const promptContext = webhook.promptContext;
+  if (promptContext) {
+    for (const [reduction, reduce] of [
+      ["compacted", compactPromptContextSubIssues],
+      ["omitted", omitPromptContextSubIssues],
+    ] as const) {
+      if (prompt.length <= MAX_WEB_PROMPT_CHARS) break;
+      const reduced = buildPromptContextPrompt(reduce(promptContext)) + instructionsSuffix;
+      if (reduced.length >= prompt.length) continue;
+      log.info("agent_session.prompt_sub_issues_reduced", {
+        trace_id: traceId,
+        issue_identifier: issue.identifier,
+        reduction,
+        prompt_length: prompt.length,
+        reduced_prompt_length: reduced.length,
+        prompt_limit: MAX_WEB_PROMPT_CHARS,
+      });
+      prompt = reduced;
+    }
   }
 
   if (prompt.length > MAX_WEB_PROMPT_CHARS) {
@@ -582,6 +623,9 @@ async function handleNewSession(
     log.warn("agent_session.prompt_too_long", {
       trace_id: traceId,
       issue_identifier: issue.identifier,
+      action: webhook.action,
+      has_prompt_context: Boolean(promptContext),
+      prompt_context_length: promptContext?.length ?? 0,
       prompt_length: prompt.length,
       prompt_limit: MAX_WEB_PROMPT_CHARS,
     });
@@ -606,17 +650,30 @@ async function handleNewSession(
   const actorEmail = linearUser?.email ?? undefined;
 
   const labelModel = extractModelFromLabels(labels);
-  const { harness, model, reasoningEffort } = resolveSessionAgentSettings({
-    envDefaultModel: env.DEFAULT_MODEL,
-    configHarness: integrationConfig.harness,
-    configModel: integrationConfig.model,
-    configReasoningEffort: integrationConfig.reasoningEffort,
-    allowUserPreferenceOverride: integrationConfig.allowUserPreferenceOverride,
-    allowLabelModelOverride: integrationConfig.allowLabelModelOverride,
-    userModel,
-    userReasoningEffort,
-    labelModel,
-  });
+  // Unavailable model preferences keep the resolved model; session admission then decides.
+  const agentSettings = resolveConnectedSessionAgentSettings(
+    {
+      envDefaultModel: env.DEFAULT_MODEL,
+      configHarness: integrationConfig.harness,
+      configModel: integrationConfig.model,
+      configReasoningEffort: integrationConfig.reasoningEffort,
+      allowUserPreferenceOverride: integrationConfig.allowUserPreferenceOverride,
+      allowLabelModelOverride: integrationConfig.allowLabelModelOverride,
+      userModel,
+      userReasoningEffort,
+      labelModel,
+    },
+    await getModelAvailability(env, traceId)
+  );
+  if (!agentSettings.ok) {
+    await emitAgentActivity(client, agentSessionId, { type: "error", body: agentSettings.message });
+    log.info("agent_session.model_unavailable", {
+      trace_id: traceId,
+      issue_identifier: issue.identifier,
+    });
+    return;
+  }
+  const { harness, model, reasoningEffort } = agentSettings;
 
   const compatibilityError = checkHarnessCompatibility(harness, model, undefined, reasoningEffort);
   if (compatibilityError) {
@@ -726,9 +783,12 @@ async function handleNewSession(
     } catch {
       /* ignore */
     }
+    const refusal = describePromptRefusal(promptErrBody);
     await emitAgentActivity(client, agentSessionId, {
       type: "error",
-      body: `Failed to send the prompt to the coding session.\n\n\`HTTP ${promptRes.status}: ${promptErrBody.slice(0, 200)}\``,
+      body: refusal
+        ? `${refusal} The prompt was not sent to the coding session.`
+        : `Failed to send the prompt to the coding session.\n\n\`HTTP ${promptRes.status}: ${promptErrBody.slice(0, 200)}\``,
     });
     log.error("control_plane.send_prompt", {
       trace_id: traceId,

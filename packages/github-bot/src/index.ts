@@ -27,6 +27,7 @@ import {
   handleIssueComment,
   handleReviewComment,
   isReviewRequestedForBot,
+  reviewRequestLogins,
   type HandlerResult,
 } from "./handlers";
 import { createKvCacheStore } from "@open-inspect/shared/cache-store";
@@ -175,9 +176,13 @@ const COMMENTED_SKIP_REASONS: ReadonlySet<string> = new Set([
   "not_member",
   "target_team_missing_grant",
   "team_archived",
+  "team_required",
   "invalid_inline_flags",
   "model_preferences_unavailable",
   "harness_model_incompatible",
+  "no_selectable_model",
+  "provider_not_connected",
+  "provider_selection_unavailable",
 ]);
 
 async function handleWebhook(
@@ -309,7 +314,7 @@ function dispatchHandler(
         return handlePullRequestOpened(env, log, parsed.data, traceId);
       }
       if (p.action === "review_requested") {
-        if (!isReviewRequestedForBot(payload, env.GITHUB_BOT_USERNAME)) {
+        if (!isReviewRequestedForBot(payload, reviewRequestLogins(env))) {
           return Promise.resolve({ outcome: "skipped", skip_reason: "review_not_for_bot" });
         }
         const parsed = reviewRequestedPayloadSchema.safeParse(payload);

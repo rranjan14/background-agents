@@ -82,8 +82,8 @@ type FormState = {
   name: string;
   authMode: McpAuthMode;
   managedRouting: boolean;
+  /** The issuer the control plane pinned on the last save. Read-only: the server's metadata names it. */
   issuer: string;
-  resource: string;
   type: "local" | "remote";
   command: string;
   url: string;
@@ -98,7 +98,6 @@ const emptyForm: FormState = {
   authMode: "service_credentials",
   managedRouting: false,
   issuer: "",
-  resource: "",
   type: "local",
   command: "",
   url: "",
@@ -151,7 +150,6 @@ function metadataToForm(metadata: McpServerMetadata): FormState {
     authMode,
     managedRouting: metadata.managedRouting ?? false,
     issuer: metadata.oauth?.issuer ?? "",
-    resource: metadata.oauth?.resource ?? "",
     type: metadata.type,
     command:
       metadata.command
@@ -478,20 +476,16 @@ function McpServerForm({
           </Label>
           {form.authMode === "user_oauth" && (
             <>
-              <Label>OAuth issuer</Label>
-              <Input
-                type="url"
-                value={form.issuer}
-                onChange={(e) => setForm({ ...form, issuer: e.target.value })}
-                placeholder="https://gateway.example.com/mcp"
-              />
-              <Label>OAuth resource</Label>
-              <Input
-                type="url"
-                value={form.resource}
-                onChange={(e) => setForm({ ...form, resource: e.target.value })}
-                placeholder={form.url || "https://gateway.example.com/mcp"}
-              />
+              <p className="text-xs text-muted-foreground">
+                {form.issuer ? (
+                  <>
+                    OAuth issuer: <code className="text-xs">{form.issuer}</code>. It is read from
+                    the server again when you save.
+                  </>
+                ) : (
+                  "The OAuth issuer is discovered from the server URL when you save."
+                )}
+              </p>
               <p className="text-xs text-muted-foreground">
                 Users connect their accounts in Personal → Connections. Supported servers use
                 public-client OAuth with PKCE and Streamable HTTP.
@@ -678,13 +672,8 @@ export function McpServersSettings() {
               url: form.url.trim(),
               authMode: form.authMode,
               managedRouting: form.managedRouting,
-              oauth:
-                form.authMode === "user_oauth"
-                  ? {
-                      issuer: form.issuer.trim(),
-                      resource: form.resource.trim() || form.url.trim(),
-                    }
-                  : null,
+              // For personal OAuth the control plane discovers the issuer and resource from the URL.
+              ...(form.authMode === "user_oauth" ? {} : { oauth: null }),
               ...(includeCredentials ? { headers: envRecord } : {}),
             }
           : {
@@ -843,14 +832,14 @@ export function McpServersSettings() {
                     disabled={!canManage}
                   >
                     <ChevronRightIcon
-                      className={`w-3 h-3 text-muted-foreground flex-shrink-0 transition-transform ${
+                      className={`w-3 h-3 text-muted-foreground shrink-0 transition-transform ${
                         isExpanded ? "rotate-90" : ""
                       }`}
                     />
                     {server.type === "remote" ? (
-                      <GlobeIcon className="w-4 h-4 text-muted-foreground flex-shrink-0" />
+                      <GlobeIcon className="w-4 h-4 text-muted-foreground shrink-0" />
                     ) : (
-                      <TerminalIcon className="w-4 h-4 text-muted-foreground flex-shrink-0" />
+                      <TerminalIcon className="w-4 h-4 text-muted-foreground shrink-0" />
                     )}
                     <div className="min-w-0">
                       <div className="text-sm font-medium text-foreground truncate">
@@ -873,7 +862,7 @@ export function McpServersSettings() {
                   </button>
 
                   {canManage && (
-                    <div className="flex items-center gap-1 flex-shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       <Switch
                         checked={server.enabled}
                         onCheckedChange={() => handleToggle(server)}

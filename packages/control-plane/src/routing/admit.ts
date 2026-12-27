@@ -1,6 +1,7 @@
 /** Route admission as Hono middleware over the framework-neutral admission pipeline. */
 
 import type { Context as HonoContext, MiddlewareHandler } from "hono";
+import { routePath } from "hono/route";
 import type { ParamKeys, ParamKeyToRecord } from "hono/types";
 import type { Simplify, UnionToIntersection } from "hono/utils/types";
 import { personalAccessTokenRouteViolation } from "../authorization/personal-access-token-policy";
@@ -113,7 +114,7 @@ export function admit<const Policy extends AdmissionPolicy>(
   if (principalless && policy.authorization.kind !== "none") {
     throw new Error("Route without a verified principal cannot require authorization");
   }
-  if (policy.personalAccessTokens === "accept") {
+  if (policy.personalAccessTokens !== undefined) {
     const violation = personalAccessTokenRouteViolation(policy);
     if (violation) throw new Error(`Route cannot accept personal access tokens: ${violation}`);
   }
@@ -124,7 +125,7 @@ export function admit<const Policy extends AdmissionPolicy>(
     // Recorded before anything can fail so the lifecycle finalizes an
     // admission error with this route's response policy.
     c.set("routePolicy", policy);
-    if (malformedSegment(c.req.routePath, pathname)) {
+    if (malformedSegment(routePath(c), pathname)) {
       const result: RouteAdmissionResult = {
         kind: "denied",
         response: error("Invalid path encoding", 400),

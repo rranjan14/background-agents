@@ -6,7 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import userEvent from "@testing-library/user-event";
 import * as matchers from "@testing-library/jest-dom/matchers";
 import type { ReactNode } from "react";
-import { DEFAULT_MODEL } from "@open-inspect/shared/models";
+import { DEFAULT_MODEL, TEST_MODELS } from "@open-inspect/shared/models";
 import { MAX_AUTOMATION_NAME_LENGTH } from "@open-inspect/shared/types/automations";
 import NewAutomationPage from "./page";
 import { browserApiFetch } from "@/lib/browser-api-fetch";
@@ -17,7 +17,11 @@ afterEach(cleanup);
 
 // Mutable per-test inputs (vi.mock factories are hoisted, so they close over these).
 let search = "";
-let enabledModelsValue: string[] = [DEFAULT_MODEL, "anthropic/claude-opus-4-8", "openai/gpt-5.5"];
+let enabledModelsValue: string[] = [
+  DEFAULT_MODEL,
+  "anthropic/claude-opus-4-8",
+  TEST_MODELS.reasoning,
+];
 let canCreate = true;
 let sourceAutomation: Record<string, unknown> | null = null;
 let sourcesById: Record<string, Record<string, unknown>> = {};
@@ -126,7 +130,7 @@ vi.mock("@/hooks/use-enabled-models", () => ({
     enabledModelOptions: [
       {
         category: "Anthropic",
-        models: [{ id: DEFAULT_MODEL, name: "Claude Sonnet 4.6", description: "" }],
+        models: [{ id: DEFAULT_MODEL, name: "Claude Sonnet 5.5", description: "" }],
       },
     ],
     loading: false,
@@ -141,7 +145,7 @@ vi.mock("@/components/ui/combobox", () => ({
 
 beforeEach(() => {
   search = "";
-  enabledModelsValue = [DEFAULT_MODEL, "anthropic/claude-opus-4-8", "openai/gpt-5.5"];
+  enabledModelsValue = [DEFAULT_MODEL, "anthropic/claude-opus-4-8", TEST_MODELS.reasoning];
   canCreate = true;
   sourceAutomation = null;
   sourcesById = {};
@@ -360,7 +364,7 @@ describe("NewAutomationPage template pre-fill", () => {
 
     expect(screen.getByDisplayValue("Scan codebase for vulnerabilities")).toBeInTheDocument();
     // Falls back to the enabled default model rather than the unenabled suggestion.
-    expect(screen.getByText("claude sonnet 4.6")).toBeInTheDocument();
+    expect(screen.getByText("claude sonnet 5.5")).toBeInTheDocument();
     expect(screen.queryByText("claude opus 4.8")).not.toBeInTheDocument();
   });
 });
@@ -374,7 +378,7 @@ describe("NewAutomationPage duplicate", () => {
     triggerType: "schedule",
     scheduleCron: "30 6 * * 1",
     scheduleTz: "UTC",
-    model: "openai/gpt-5.5",
+    model: TEST_MODELS.reasoning,
     reasoningEffort: null,
     eventType: null,
     triggerConfig: null,
@@ -390,7 +394,7 @@ describe("NewAutomationPage duplicate", () => {
 
     expect(screen.getByDisplayValue("Nightly review (copy)")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Review yesterday's commits")).toBeInTheDocument();
-    expect(screen.getByText("gpt 5.5")).toBeInTheDocument();
+    expect(screen.getByText("noop reasoning")).toBeInTheDocument();
     expect(screen.getByText(/duplicating/i)).toBeInTheDocument();
   });
 
